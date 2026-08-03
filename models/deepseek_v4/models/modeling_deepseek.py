@@ -1950,8 +1950,16 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
         # mhc
         hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
 
+        dspark_hidden_states = {}
+        capture_dspark_hidden = (
+            self.infer_config.model_config.speculative_method == "dspark"
+            and self.infer_config.model_config.next_n > 0
+        )
+        dspark_target_layer_ids = list(getattr(self.config, "dspark_target_layer_ids", []))
+        dspark_target_layer_id_set = set(dspark_target_layer_ids)
+
         with superkernel_scope(self.enable_superkernel and not is_prefill, label, option):
-            for decoder_layer in self.layers:
+            for layer_idx, decoder_layer in enumerate(self.layers):
                 hidden_states = decoder_layer(
                     hidden_states,
                     attn_metadata=attn_metadata,
@@ -1960,8 +1968,23 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
                     cur_topk_list=cur_topk_list,
                     input_ids=input_ids,
                 )
+                if capture_dspark_hidden and layer_idx in dspark_target_layer_id_set:
+                    # DSpark consumes the mean-pooled post-mHC output of each
+                    # configured target layer, before the target final HC head/norm.
+                    dspark_hidden_states[layer_idx] = hidden_states.mean(dim=1)
         hidden_states = self.hc_head(hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base)
         hidden_states = self.norm(hidden_states)
+        if capture_dspark_hidden:
+            expected = len(dspark_target_layer_ids)
+            if len(dspark_hidden_states) != expected:
+                raise RuntimeError(
+                    "Failed to collect all DSpark target hidden states: "
+                    f"expected {expected}, got {len(dspark_hidden_states)}"
+                )
+            return hidden_states, torch.cat(
+                [dspark_hidden_states[layer_idx] for layer_idx in dspark_target_layer_ids],
+                dim=-1,
+            )
         return hidden_states
 
 
@@ -2020,6 +2043,24 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
 
     @staticmethod
     def update_model_cfg(config, infer_config: InferenceConfig):
+        if infer_config.model_config.speculative_method == "dspark":
+            required_fields = (
+                "dspark_block_size",
+                "dspark_target_layer_ids",
+                "dspark_noise_token_id",
+                "dspark_markov_rank",
+            )
+            missing_fields = [name for name in required_fields if not hasattr(config, name)]
+            if missing_fields:
+                raise ValueError(
+                    f"DSpark checkpoint config is missing required fields: {missing_fields}"
+                )
+            if infer_config.model_config.next_n != int(config.dspark_block_size):
+                raise ValueError(
+                    "DSpark next_n must match the checkpoint block size: "
+                    f"next_n={infer_config.model_config.next_n}, "
+                    f"dspark_block_size={config.dspark_block_size}"
+                )
         if config.compress_ratios is not None:
             # When compress_ratio == 0, set compress_ratio to 1 for convenience.
             for i, val in enumerate(config.compress_ratios):
@@ -2148,8 +2189,8 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
             raise ValueError(f"{enable_limit_core=} only supports platform A3!")
         if enable_limit_core and enable_pypto:
             raise ValueError(f"{enable_pypto=} does not support {enable_limit_core=}!")
-        if next_n > 3:
-            raise ValueError(f"{next_n=} must equal or smaller than 3")
+        if model_config.speculative_method != "dspark" and next_n > 3:
+            raise ValueError(f"{next_n=} must equal or smaller than 3 for MTP")
 
         if parallel_config.cp_size > 1 and scheduler_config.cp_mini_batch != 1:
             raise ValueError(f"when cp enabled, {scheduler_config.cp_mini_batch=} should be 1")
@@ -2588,7 +2629,11 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
             cur_topk_list=cur_topk_list,
         ) # (num_tokens, hidden_size)
 
-        prev_hidden_states = outputs
+        target_hidden_states = None
+        if isinstance(outputs, tuple):
+            outputs, target_hidden_states = outputs
+
+        prev_hidden_states = target_hidden_states if target_hidden_states is not None else outputs
 
         logits = self.forward_lm_head(outputs, attn_metadata["actual_seq_q"], is_prefill, attn_metadata)
         return logits, prev_hidden_states

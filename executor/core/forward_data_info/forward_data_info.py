@@ -102,10 +102,14 @@ class MTPInfo:
         is_prefill: Whether the current phase is prefill (initial token processing).
         spec_tokens: Accumulated speculative token sequence for main model verification.
         accepted_num: Number of accepted tokens per sample in current iteration.
+        draft_kv_advance: Shared metadata length advanced only by the draft worker.
     """
     is_prefill: Optional[bool] = False
     spec_tokens: Optional[torch.Tensor] = None
     accepted_num: Optional[torch.Tensor] = None
+    # Number of shared ForwardMetaData KV steps performed only by the draft
+    # worker. Decode target-verification rollback is handled separately.
+    draft_kv_advance: int = 0
 
     def set_mtp_info(self, **kwargs):
         """Update MTPInfo instance attributes from keyword arguments.
@@ -366,11 +370,13 @@ class Batch:
                 )
                 spec_tokens = self.mtp_infos.spec_tokens[output_idx] if self.mtp_infos.spec_tokens is not None else None
                 request.update_mtp_info(accepted_num, spec_tokens)
-                # Since the main model and draft model share forward_metadata, and total_lens includes MTP inference
-                # length when MTP is enabled, after iteration completes, subtract the MTP added length (next_n - 1)
-                # and inference length (next_n) to get the current request's computed_lens.
+                # Roll target verification back to the accepted prefix. Some
+                # draft workers also advance shared ForwardMetaData; DSpark does
+                # not because its proposal cache is private.
                 next_n = spec_tokens.shape[-1]
-                computed_lens = total_lens - next_n - (next_n - 1)
+                target_verify_advance = 0 if is_prefill else next_n
+                draft_kv_advance = self.mtp_infos.draft_kv_advance
+                computed_lens = total_lens - target_verify_advance - draft_kv_advance
             else:
                 computed_lens = total_lens
 

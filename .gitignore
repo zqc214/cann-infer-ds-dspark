@@ -24,3 +24,9 @@ ops/ascendc/output/
 /.opencode/
 /.codex/
 /CLAUDE.md
+
+# Local model checkpoints and checkpoint metadata
+/ckpts/
+**/*.safetensors
+/model.safetensors.index.json
+/config.json

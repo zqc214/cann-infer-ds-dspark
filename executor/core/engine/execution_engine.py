@@ -26,7 +26,7 @@ from executor.core.config import InferenceConfig, PlatformVersion
 from executor.utils import get_default_group
 from executor.utils.forward_metadata import PrefillCPMetaData, set_forward_metadata, get_forward_metadata
 from executor.utils.profiler_context import ProfilerManager
-from executor.core.model_worker import ModelWorker, MTPWorker
+from executor.core.model_worker import DraftWorker, ModelWorker, MTPWorker
 from executor.core.tokenizer_registry import get_tokenizer
 from executor.core.kv_cache import KVCacheManager, ModelCacheInfo, create_single_type_managers
 from executor.core.kv_cache.cache_utils import allocate_cache_tensors, calculate_block_num, \
@@ -59,6 +59,7 @@ class ExecutionEngine:
         self.temperature = self.infer_config.data_config.temperature
         self.block_size = self.infer_config.scheduler_config.block_size
         self.next_n = self.infer_config.model_config.next_n
+        self.speculative_method = self.infer_config.model_config.speculative_method
         # PD (prefill or decode) roles hold only their own KV and do not need the MTP draft-token buffer
         self.is_online = (
             infer_config.disagg_config.disaggregation_mode in ("PREFILL", "DECODE")
@@ -77,14 +78,25 @@ class ExecutionEngine:
         self.global_rank = self.infer_config.parallel_config.global_rank
         self.world_size = self.infer_config.parallel_config.world_size
         custom_params = self.infer_config.model_config.custom_params
+        if (
+            self.exe_mode == "npugraph_ex"
+            and custom_params.get("enable_graph_recompile_log", False)
+        ):
+            try:
+                torch._logging.set_logs(recompiles=True)
+                logger.info("Enabled torch.compile recompile diagnostics for npugraph_ex")
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.warning("Unable to enable torch.compile recompile diagnostics: %s", exc)
         enable_afd = custom_params.get("enable_afd", False)
         self.is_afd_ffn_rank = enable_afd and self.global_rank < self.world_size // 2
         self._init_device()
 
         # Initialize workers
         self.main_worker = ModelWorker(self.infer_config, self.device)
-        self.mtp_worker = MTPWorker(self.infer_config, self.device) if self.next_n > 0 \
-            and not self.is_afd_ffn_rank else None
+        self.mtp_worker = None
+        if self.next_n > 0 and not self.is_afd_ffn_rank:
+            worker_cls = DraftWorker if self.speculative_method == "dspark" else MTPWorker
+            self.mtp_worker = worker_cls(self.infer_config, self.device)
 
         # Profiling configuration
         self.enable_profiler = self.infer_config.model_config.enable_profiler
@@ -136,7 +148,7 @@ class ExecutionEngine:
 
         if self.mtp_worker is not None:
             if mtp_model_cls is not None:
-                logger.info("Loading mtp model...")
+                logger.info("Loading %s draft model...", self.speculative_method)
                 self.mtp_worker.mtp_model_worker.init(
                     mtp_model_cls, config_cls, comm_manager=self.comm_manager,
                 )
@@ -147,8 +159,10 @@ class ExecutionEngine:
                 self.mtp_worker.share_weights_from_main_model(self.main_worker.model)
             else:
                 model_name = self.infer_config.model_config.model_name
-                raise ValueError(f"next_n > 0 enables speculative inference, but {model_name} doesn't " +
-                                 "contain an MTP model and doesn't support speculative inference; set next_n to 0")
+                raise ValueError(
+                    f"next_n > 0 enables {self.speculative_method!r} speculative inference, "
+                    f"but {model_name} has no matching draft model; set next_n to 0 or choose a supported method"
+                )
 
         # Initialize tokenizer (from main worker)
         self.hf_config = self.main_worker.hf_config
@@ -729,7 +743,28 @@ class ExecutionEngine:
             set_forward_metadata(is_warm_up=True)
             model_inputs["forward_metadata"] = get_forward_metadata()
             output, _ = self.main_worker.inference(model_inputs, is_prefill=True)
-            if self.mtp_worker:
+            if self.mtp_worker and self.speculative_method == "dspark":
+                logger.info("Warm-up [DSpark]: seeding cache and compiling proposal decode...")
+                logits, target_hidden_states = output
+                warmup_batch = Batch(
+                    requests=[None] * prefill_batch_size,
+                    is_prefill=True,
+                    input_ids=dummy_input_ids,
+                    seq_lens=dummy_seq_lens,
+                )
+                main_next_tokens = torch.argmax(logits[:, -1:, :], dim=-1)
+                accepted_num = torch.zeros(
+                    prefill_batch_size, dtype=torch.long, device=self.device)
+                self.mtp_worker.inference(
+                    warmup_batch,
+                    main_next_tokens,
+                    accepted_num,
+                    model_inputs,
+                    target_hidden_states,
+                    warm_up=True,
+                )
+                self.mtp_worker.assert_graph_ready(require_replay=True)
+            elif self.mtp_worker:
                 logger.info("Warm-up [MTP]: executing model prefill step...")
                 prev_hidden_states = output[1]
                 model_inputs['prev_hidden_states'] = prev_hidden_states
@@ -763,9 +798,20 @@ class ExecutionEngine:
             if self.exe_mode in ["ge_graph", "npugraph_ex"]:
                 logger.info("Warm-up: triggering graph compilation...")
                 self.main_worker.compile_model()
-            output, _ = self.main_worker.inference(model_inputs, is_prefill=False)
+            if self.exe_mode == "npugraph_ex":
+                logger.info("TARGET_GRAPH_CAPTURE_START backend=npugraph_ex")
+            try:
+                output, _ = self.main_worker.inference(model_inputs, is_prefill=False)
+            except Exception as exc:
+                if self.exe_mode == "npugraph_ex":
+                    raise RuntimeError(
+                        "TARGET_GRAPH_CAPTURE_FAILED backend=npugraph_ex"
+                    ) from exc
+                raise
+            if self.exe_mode == "npugraph_ex":
+                logger.info("TARGET_GRAPH_CAPTURE_SUCCESS backend=npugraph_ex")
 
-            if self.mtp_worker:
+            if self.mtp_worker and self.speculative_method == "mtp":
                 logger.info("Warm-up [MTP]: executing mtp model decode step...")
                 model_inputs['prev_hidden_states'] = output[1]
                 if self.exe_mode in ["ge_graph", "npugraph_ex"]:

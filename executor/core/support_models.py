@@ -104,6 +104,13 @@ _specs: dict[str, list[tuple[str, str]]] = {
     ],
 }
 
+_draft_specs: dict[tuple[str, str], tuple[str, str]] = {
+    ("deepseek_v4", "dspark"): (
+        "models.deepseek_v4.models.modeling_dspark",
+        "DeepseekV3ModelDSpark",
+    ),
+}
+
 
 def load_model_classes(name: str) -> tuple:
     if name not in _specs:
@@ -112,3 +119,17 @@ def load_model_classes(name: str) -> tuple:
         return tuple(getattr(importlib.import_module(m), a) for m, a in _specs[name])
     except Exception as e:
         raise ImportError(f"failed to load model '{name}': {e}") from e
+
+
+def load_draft_model_class(name: str, speculative_method: str):
+    """Load an optional method-specific speculative draft model class."""
+    spec = _draft_specs.get((name, speculative_method))
+    if spec is None:
+        return None
+    module_name, attr_name = spec
+    try:
+        return getattr(importlib.import_module(module_name), attr_name)
+    except Exception as e:
+        raise ImportError(
+            f"failed to load {speculative_method!r} draft model for '{name}': {e}"
+        ) from e

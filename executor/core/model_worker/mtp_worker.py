@@ -313,7 +313,12 @@ class MTPWorker:
         if not batch.mtp_infos:
             batch.mtp_infos = MTPInfo()
         batch.mtp_infos.set_mtp_info(
-            accepted_num=accepted_num, is_prefill=batch.is_prefill, next_n=self.next_n, spec_tokens=None)
+            accepted_num=accepted_num,
+            is_prefill=batch.is_prefill,
+            next_n=self.next_n,
+            spec_tokens=None,
+            draft_kv_advance=(2 * self.next_n - 1) if batch.is_prefill else (self.next_n - 1),
+        )
 
         # Step 1: Get initial MTP model inputs
         model_inputs_mtp = self.get_mtp_model_inputs(

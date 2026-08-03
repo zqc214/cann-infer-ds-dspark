@@ -280,13 +280,28 @@ class DSparkAttention(Attention):
         block_num_per_batch, block_table, seqused_kv, metadata = \
             attn_metadata["dspark_fused_fa_metadata"]
         padded_tokens = block_num_per_batch * self.block_size
+        if not attn_metadata["dspark_use_main_context"]:
+            # Pack every request's valid (possibly short) context directly
+            # before its draft block. seqused_kv masks unused ring slots.
+            ring_inputs = attn_metadata["dspark_ring_inputs"]
+            context_kv = context_kv * ring_inputs["context_valid_mask"].unsqueeze(-1)
+            kv = context_kv.new_zeros((bsz, total_tokens, self.head_dim))
+            kv[:, :context_kv.shape[1]].copy_(context_kv)
+            draft_start = attn_metadata["dspark_context_lengths"].to(torch.long).view(bsz, 1)
+            draft_indices = draft_start + torch.arange(
+                draft_len, device=draft_kv.device, dtype=torch.long).view(1, draft_len)
+            kv.scatter_(
+                1,
+                draft_indices.unsqueeze(-1).expand(-1, -1, self.head_dim),
+                draft_kv,
+            )
+        else:
+            kv = torch.cat([context_kv, draft_kv], dim=1)
         # SparseAttnSharedKV consumes PA blocks, so pad only the physical KV
         # storage while seqused_kv keeps the logical token count unchanged.
         if padded_tokens > total_tokens:
             pad = draft_kv.new_zeros((bsz, padded_tokens - total_tokens, self.head_dim))
-            kv = torch.cat([context_kv, draft_kv, pad], dim=1)
-        else:
-            kv = torch.cat([context_kv, draft_kv], dim=1)
+            kv = torch.cat([kv, pad], dim=1)
         kv = kv.view(bsz * block_num_per_batch, self.block_size, 1, self.head_dim).contiguous()
 
         return self.dspark_sparse_attn_ops(
@@ -402,7 +417,8 @@ class DSparkAttention(Attention):
                     cache_positions = target_hidden_positions.to(
                         device=main_kv.device, dtype=torch.int32).reshape(bsz, -1)
                 cache = self._ensure_dspark_kv_cache(bsz, main_kv.device, main_kv.dtype)
-                cache[:bsz].zero_()
+                valid_rows = (cache_positions[:, :main_kv.shape[1]] >= 0).any(dim=1)
+                cache[:bsz].masked_fill_(valid_rows.view(-1, 1, 1), 0)
                 self._write_dspark_cache(main_kv, cache_positions[:, :main_kv.shape[1]])
             return x
 
@@ -752,6 +768,24 @@ class DeepseekV3ModelDSpark(DeepseekV3ForCausalLM):
 
         return DraftWorker(infer_config, device)
 
+    @staticmethod
+    def update_model_cfg(config, infer_config: InferenceConfig):
+        compress_ratios = getattr(config, "compress_ratios", None)
+        if compress_ratios is None:
+            raise ValueError("DSpark requires compress_ratios in the checkpoint config.")
+        derived_num_layers = len(compress_ratios) - int(config.num_hidden_layers)
+        configured_num_layers = getattr(config, "dspark_num_layers", None)
+        if configured_num_layers is None:
+            configured_num_layers = derived_num_layers
+        configured_num_layers = int(configured_num_layers)
+        if configured_num_layers <= 0 or configured_num_layers != derived_num_layers:
+            raise ValueError(
+                "Invalid DSpark stage count: "
+                f"configured={configured_num_layers}, derived={derived_num_layers}"
+            )
+        config.dspark_num_layers = configured_num_layers
+        DeepseekV3ForCausalLM.update_model_cfg(config, infer_config)
+
     def __init__(self, config: DeepseekV3Config, infer_config: InferenceConfig, **kwargs):
         super().__init__(config, infer_config, is_mtp=True, comm_manager=kwargs.get("comm_manager"))
         self.dspark_block_size = config.dspark_block_size
@@ -778,6 +812,42 @@ class DeepseekV3ModelDSpark(DeepseekV3ForCausalLM):
             DeepseekV3ModelDSparkLayer(config, infer_config, stage_idx, **dspark_kwargs)
             for stage_idx in range(self.dspark_num_layers)
         ])
+
+    def check_model_settings(self):
+        super().check_model_settings()
+        if self.infer_config.model_config.speculative_method != "dspark":
+            raise ValueError("DeepseekV3ModelDSpark requires speculative_method='dspark'.")
+        if self.infer_config.model_config.next_n != self.dspark_block_size:
+            raise ValueError(
+                "DSpark next_n must match the checkpoint block size: "
+                f"next_n={self.infer_config.model_config.next_n}, "
+                f"dspark_block_size={self.dspark_block_size}"
+            )
+        if self.infer_config.parallel_config.cp_size != 1:
+            raise NotImplementedError("DSpark speculative decoding does not support context parallel prefill yet.")
+        if self.infer_config.disagg_config.disaggregation_mode != "NONE":
+            raise NotImplementedError("DSpark speculative decoding currently supports offline inference only.")
+        if (
+            self.infer_config.model_config.exe_mode == "npugraph_ex"
+            and self.infer_config.model_config.enable_dynamic_graph
+        ):
+            raise ValueError(
+                "DSpark npugraph_ex decode uses a fixed-shape capture contract; "
+                "set enable_dynamic_graph=False."
+            )
+        target_layer_ids = list(self.dspark_target_layer_ids)
+        if not target_layer_ids or len(set(target_layer_ids)) != len(target_layer_ids):
+            raise ValueError(f"Invalid dspark_target_layer_ids={target_layer_ids}")
+        if min(target_layer_ids) < 0 or max(target_layer_ids) >= self.config.num_hidden_layers:
+            raise ValueError(
+                f"dspark_target_layer_ids={target_layer_ids} must be within "
+                f"[0, {self.config.num_hidden_layers - 1}]"
+            )
+
+    def get_cache_info(self):
+        # DSpark owns fixed-size per-layer ring buffers and must not expose the
+        # unused inherited MTP layer as framework-managed target KV cache.
+        return None
 
     def prepare_inputs_for_generation(self, input_ids, **kwargs):
         cache_data = kwargs.get("cache_data")
@@ -874,17 +944,20 @@ class DeepseekV3ModelDSpark(DeepseekV3ForCausalLM):
         device = target_hidden_states.device
         dtype = target_hidden_states.dtype
         draft_len = int(self.dspark_block_size)
-        use_main_context = target_hidden_positions is not None
+        # Explicit positions identify valid incremental updates (including
+        # -1 padding). Normal executor decode still uses the private ring cache.
+        use_main_context = False
         attn_metadata["dspark_use_main_context"] = use_main_context
+        explicit_main_positions = None
         if target_hidden_positions is not None:
-            main_positions = target_hidden_positions.to(
+            explicit_main_positions = target_hidden_positions.to(
                 device=device, dtype=torch.long).reshape(batch_size, main_len)
             valid_main_positions = torch.where(
-                main_positions >= 0,
-                main_positions,
-                torch.zeros_like(main_positions),
+                explicit_main_positions >= 0,
+                explicit_main_positions,
+                torch.zeros_like(explicit_main_positions),
             )
-            last_context_pos = main_positions.max(dim=1).values
+            last_context_pos = explicit_main_positions.max(dim=1).values
             draft_offsets = torch.arange(
                 self.dspark_block_size,
                 device=device,
@@ -906,11 +979,15 @@ class DeepseekV3ModelDSpark(DeepseekV3ForCausalLM):
             positions = base + offsets
         else:
             positions = positions[:, :total_len]
-        main_positions = positions[:, :main_len]
+        main_positions = (
+            explicit_main_positions
+            if explicit_main_positions is not None
+            else positions[:, :main_len]
+        )
         draft_positions = positions[:, main_len:total_len]
         attn_metadata["dspark_last_position"] = positions[:, -1].to(torch.int32)
 
-        if target_hidden_positions is None:
+        if not use_main_context:
             valid = main_positions >= 0
             safe_positions = torch.where(valid, main_positions, torch.zeros_like(main_positions))
             cache_idx = safe_positions.remainder(first_attn.window_size)
@@ -921,14 +998,18 @@ class DeepseekV3ModelDSpark(DeepseekV3ForCausalLM):
             slot_weight = slot_match.to(dtype).unsqueeze(-1)
 
             block_start = draft_positions[:, :1]
-            context_start = torch.clamp(block_start - first_attn.window_size, min=0)
+            context_lengths = torch.clamp(
+                block_start, min=0, max=first_attn.window_size).reshape(-1)
+            context_start = block_start - context_lengths.view(-1, 1)
             window_offsets = torch.arange(
                 first_attn.window_size, device=device, dtype=torch.long).view(1, -1)
             window_cache_idx = (context_start + window_offsets).remainder(first_attn.window_size)
             attn_metadata["dspark_ring_inputs"] = {
                 "cache_update": (slot_weight, slot_has_update),
                 "window_cache_idx": window_cache_idx,
+                "context_valid_mask": window_offsets < context_lengths.view(-1, 1),
             }
+            attn_metadata["dspark_context_lengths"] = context_lengths
 
         context_len = main_len if use_main_context else int(first_attn.window_size)
         total_tokens = context_len + draft_len
@@ -938,12 +1019,13 @@ class DeepseekV3ModelDSpark(DeepseekV3ForCausalLM):
             device=device,
             dtype=torch.int32,
         ).view(batch_size, block_num_per_batch)
-        seqused_kv = torch.full(
-            (batch_size,),
-            total_tokens,
-            device=device,
-            dtype=torch.int32,
-        )
+        if use_main_context:
+            seqused_kv = torch.full(
+                (batch_size,), total_tokens, device=device, dtype=torch.int32)
+        else:
+            seqused_kv = (
+                attn_metadata["dspark_context_lengths"] + draft_len
+            ).to(torch.int32)
         attn_metadata["dspark_fused_fa_inputs"] = {
             "batch_size": batch_size,
             "max_seqlen_q": draft_len,

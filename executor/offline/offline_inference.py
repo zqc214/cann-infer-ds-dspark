@@ -25,7 +25,7 @@ from executor.core.forward_data_info import SamplingParams
 from executor.core.engine import ExecutionEngine
 from executor.core.scheduler import Scheduler
 from executor.core.forward_data_info import GenerationOutput, Request
-from executor.core.support_models import load_model_classes
+from executor.core.support_models import load_draft_model_class, load_model_classes
 from executor.utils.common_utils import process_infer_time
 
 logger = logging.getLogger(__name__)
@@ -84,7 +84,13 @@ class OfflineInference:
         else:
             model_class, model_mtp_class, config_class = model_config_cls
             model_mtp_class = None if self.engine.next_n == 0 else model_mtp_class
-        self.engine.init(config_class, model_class, model_mtp_class)
+        draft_model_class = model_mtp_class
+        if self.engine.next_n > 0 and self.infer_config.model_config.speculative_method != "mtp":
+            draft_model_class = load_draft_model_class(
+                model_name,
+                self.infer_config.model_config.speculative_method,
+            )
+        self.engine.init(config_class, model_class, draft_model_class)
         self.engine.warm_up()
 
     def generate(
