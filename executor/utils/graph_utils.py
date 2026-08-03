@@ -29,6 +29,7 @@ def compile_model_forward(
     frozen_parameter=True,
     tiling_schedule_optimize=True,
     topology_sorting_strategy="StableRDFS",
+    npugraph_options=None,
 ):
     """
     Compile a model.forward method for graph execution.
@@ -39,6 +40,8 @@ def compile_model_forward(
         frozen_parameter: Whether to freeze parameters.
         tiling_schedule_optimize: Whether to enable tiling schedule optimization.
         topology_sorting_strategy: Strategy for topology sorting.
+        npugraph_options: Optional model-specific npugraph_ex options. These
+            override the executor defaults without changing other models.
 
     Returns:
         Compiled forward function.
@@ -65,6 +68,8 @@ def compile_model_forward(
             "super_kernel_optimize": enable_superkernel,
             "super_kernel_optimize_options": {"dcci_disable_on_kernel": [".*"]}
         }
+        if npugraph_options:
+            compile_options.update(npugraph_options)
         if enable_cache_compile:
             compiled = torch.npu.npugraph_ex.inference.cache_compile(model_forward, cache_dir=cache_dir,
                                                                      dynamic=enable_dynamic_graph,

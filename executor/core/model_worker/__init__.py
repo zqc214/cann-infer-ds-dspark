@@ -20,5 +20,6 @@ MTP Worker provides components for speculative decoding with multi-token predict
 
 from .model_worker import ModelWorker
 from .mtp_worker import MTPWorker
+from .draft_worker import DraftWorker
 
-__all__ = ["ModelWorker", "MTPWorker"]
+__all__ = ["ModelWorker", "MTPWorker", "DraftWorker"]

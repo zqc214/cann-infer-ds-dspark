@@ -138,6 +138,7 @@ class ModelConfig:
         dtype: Data type for model weights and computation (default: "bfloat16")
         with_ckpt: Whether to load checkpoint (default: True)
         next_n: Number of the speculative steps (default: 0)
+        speculative_method: Draft method selected when next_n > 0 (default: "dspark")
 
         exe_mode: Execution mode (eager, ge_graph, npugraph_ex) (default: "eager")
         enable_cache_compile: Enable cache compilation (default: False)
@@ -156,6 +157,7 @@ class ModelConfig:
     dtype: str = "bfloat16"
     with_ckpt: bool = True
     next_n: int = 0
+    speculative_method: str = "dspark"
     platform_version: PlatformVersion = PlatformVersion.A3
 
     exe_mode: str = "eager"
@@ -195,6 +197,7 @@ class ModelConfig:
             dtype=model_config_dict.get("dtype", "bfloat16"),
             with_ckpt=model_config_dict.get("with_ckpt", True),
             next_n=model_config_dict.get("next_n", 0),
+            speculative_method=model_config_dict.get("speculative_method", "dspark"),
             platform_version=PlatformVersion.from_value(platform_version_raw),
             exe_mode=model_config_dict.get("exe_mode", "eager"),
             enable_cache_compile=model_config_dict.get("enable_cache_compile", False),
@@ -219,6 +222,13 @@ class ModelConfig:
             )
         if self.enable_static_kernel and self.exe_mode != "npugraph_ex":
             raise ValueError("enable_static_kernel only supports exe_mode='npugraph_ex'")
+        if self.speculative_method not in ("mtp", "dspark"):
+            raise ValueError(
+                f"speculative_method={self.speculative_method!r} is not supported, "
+                "expected one of ['mtp', 'dspark']"
+            )
+        if self.next_n < 0:
+            raise ValueError(f"next_n must be non-negative, got {self.next_n}")
 
         if self.exe_mode == "npugraph_ex" or self.platform_version.is_ascend_950():
             os.environ["TASK_QUEUE_ENABLE"] = "1"  # npugraph_ex only supports TASK_QUEUE_ENABLE 0 or 1

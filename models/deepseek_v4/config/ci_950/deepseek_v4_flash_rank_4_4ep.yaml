@@ -1,9 +1,10 @@
 model_config:
   model_name: "deepseek_v4"
-  model_path: "/home/n00947584/model/DeepSeek-V4-Flash"
+  model_path: "/mnt/public/zqc/cann-infer-ds-dspark/ckpts/DeepSeek-V4-Flash-DSpark"
   platform_version: "950"
   with_ckpt: True
-  next_n: 3
+  next_n: 5
+  speculative_method: "dspark"
   exe_mode: "npugraph_ex"
   enable_static_kernel: False
   enable_dynamic_graph: False
@@ -12,6 +13,8 @@ model_config:
   enable_cache_compile: False
   custom_params:
     enable_multi_streams: True
+    enable_graph_recompile_log: True
+    dspark_graph_capture_limit: 1
 
 data_config:
   dataset: "default"
