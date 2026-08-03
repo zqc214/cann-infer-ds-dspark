@@ -1,0 +1,32 @@
+model_config:
+  model_name: "deepseek_r1"
+  model_path: "/data/models/origin/DeepSeek-R1-W8A8C8"
+  with_ckpt: True                   # [False, True]
+  exe_mode: "ge_graph"              # ["eager", "npugraph_ex", "ge_graph"]
+  enable_profiler: False            # [False, True]
+  force_eplb: False                 # [False, True]
+  enable_cache_compile: False       # [False, True]
+  next_n: 3
+  custom_params:
+    enable_mla_prolog: True           # [False, True]
+    enable_multi_streams: True        # [False, True]
+    enable_superkernel: False         # [False, True]
+    moe_chunk_max_len: 512
+
+data_config:
+  dataset: "InfiniteBench"  # ["default", "LongBench", "InfiniteBench"]
+  input_truncated_len: 65536
+
+parallel_config:
+  world_size: 128
+  attn_tp_size: 1
+  dense_tp_size: 4
+  moe_tp_size: 1
+  embed_tp_size: 1
+  lmhead_tp_size: 16
+
+scheduler_config:
+  block_size: 128
+  max_new_tokens: 128
+  max_prefill_tokens: 65536
+  batch_size: 256

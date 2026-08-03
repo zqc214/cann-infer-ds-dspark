@@ -1,0 +1,23 @@
+model_config:
+  model_name: "longcat_flash_lite"
+  model_path: "/data/models/LongCat-Flash-Lite"
+  exe_mode: "ge_graph"              # ["ge_graph", "eager", "npugraph_ex"]
+  with_ckpt: True                   # [False, True]
+  enable_profiler: False            # [False, True]
+  enable_cache_compile: False       # [False, True]
+
+data_config:
+  dataset: "default"                # ["default", "LongBench"]
+  input_truncated_len: 256
+
+parallel_config:
+  world_size: 8
+  attn_tp_size: 8
+  dense_tp_size: 8
+  moe_tp_size: 8
+  embed_tp_size: 8
+  lmhead_tp_size: 8
+
+scheduler_config:
+  max_new_tokens: 128
+  batch_size: 1

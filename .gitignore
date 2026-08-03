@@ -1,0 +1,26 @@
+**/log/**
+**/extra-info/**
+**/kernel_meta/**
+**/torch_compile_debug/**
+**/__pycache__/**
+
+# AscendC 编译产物
+ops/ascendc/build/
+ops/ascendc/output/
+**/*.run
+**/*.so
+**/*.o
+
+# 文档大图片
+**/docs/**/*.png
+**/docs/**/*.jpg
+**/docs/**/*.jpeg
+**/docs/**/*.gif
+
+**.tar.gz
+**/res/**
+**/experiment_results_*.log
+/.claude/
+/.opencode/
+/.codex/
+/CLAUDE.md
