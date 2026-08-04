@@ -1,11 +1,11 @@
 model_config:
   model_name: "deepseek_v4"
-  model_path: "/mnt/public/zqc/cann-infer-ds-dspark/ckpts/DeepSeek-V4-Flash-DSpark"
+  model_path: "/data/models/DeepSeek-V4-Flash-DSpark"
   platform_version: "950"
   with_ckpt: True
   next_n: 5
   speculative_method: "dspark"
-  exe_mode: "npugraph_ex"
+  exe_mode: "eager"
   enable_static_kernel: False
   enable_dynamic_graph: False
   enable_profiler: False
