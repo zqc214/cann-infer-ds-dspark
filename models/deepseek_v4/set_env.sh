@@ -14,5 +14,9 @@
 # limitations under the License.
 
 #!/bin/bash
-source "${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash"
-source "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash"
+if [ -f "${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash" ]; then
+  source "${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash"
+fi
+if [ -f "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash" ]; then
+  source "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash"
+fi

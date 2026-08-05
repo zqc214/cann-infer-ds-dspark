@@ -24,6 +24,6 @@ CURRENT_PATH=$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 RECIPES_PATH=$(dirname "$(dirname "$CURRENT_PATH")")
 export PYTHONPATH=$PYTHONPATH:$RECIPES_PATH
 
-cann_path="/usr/local/Ascend/cann-9.1/cann-9.1.0-beta.3"
+cann_path="/usr/local/Ascend/cann"
 source $cann_path/bin/setenv.bash
 export ASCEND_HOME_PATH=$cann_path
